@@ -9,6 +9,7 @@ the shared runtime checks that those services call.
 import json
 import math
 import os
+import copy
 from pathlib import Path
 import shutil
 import sys
@@ -25,6 +26,7 @@ from tqdm.auto import tqdm
 from core import quickserver_assets as assets
 from core.protocol.kmb_motion import KmbClipMask, KmbMotion, clip_source_frame_indices, encode_kmb1, parse_constraints, parse_kmb1, parse_kmb_clip
 from core.protocol.timeline_segments import parse_timeline_segments
+from core.height_constraints import normalize_height_targets, apply_height_targets
 from kimodo.frame_time import seconds_to_frame_count, seconds_to_protocol_frame_index
 
 
@@ -1276,6 +1278,15 @@ def _normalize_stage_plan(request: dict[str, Any]) -> dict[str, Any] | None:
         "loop": dict(loop),
         "post_apply": dict(post_apply),
     }
+    inside_start_reference = value.get("inside_start_reference", False)
+    if not isinstance(inside_start_reference, bool):
+        raise ValueError("stage_plan.inside_start_reference must be a boolean.")
+    normalized["inside_start_reference"] = inside_start_reference
+    for key in ("inside_source_frames", "inside_cycle_frames"):
+        item = value.get(key, 0)
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError(f"stage_plan.{key} must be a non-negative integer.")
+        normalized[key] = item
     for key in ("target_frame_count", "output_start_frame", "output_frame_count"):
         item = value.get(key)
         if item is not None and (isinstance(item, bool) or not isinstance(item, int) or item < 0):
@@ -1283,6 +1294,11 @@ def _normalize_stage_plan(request: dict[str, Any]) -> dict[str, Any] | None:
         normalized[key] = item
     if normalized["target_frame_count"] is not None and normalized["target_frame_count"] < 1:
         raise ValueError("stage_plan.target_frame_count must be positive.")
+    normalized["height_targets"] = normalize_height_targets(
+        value.get("height_targets", []), normalized["output_start_frame"] or 0,
+        normalized["output_frame_count"] if normalized["output_frame_count"] is not None else
+        (normalized["target_frame_count"] - (normalized["output_start_frame"] or 0)
+         if normalized["target_frame_count"] is not None else None))
     distance = trajectory.get("distance")
     if distance is not None and (isinstance(distance, bool) or not isinstance(distance, (int, float)) or not math.isfinite(float(distance)) or distance < 0):
         raise ValueError("stage_plan.trajectory.distance must be a finite non-negative number.")
@@ -1323,7 +1339,7 @@ def _normalize_stage_plan(request: dict[str, Any]) -> dict[str, Any] | None:
     measure_distance = trajectory_enabled and bool(trajectory.get("override_path_angle")) and not trajectory.get("override_distance", False)
     normalized["trajectory"]["scale_to_measured_distance"] = measure_distance
     normalized["stage1"] = {"enabled": measure_distance}
-    normalized["stage2"] = {"enabled": trajectory_enabled or bool(normalized["loop"].get("enabled")) or any(normalized["post_apply"].get(key, False) for key in ("inside", "outside", "fullbody_effector"))}
+    normalized["stage2"] = {"enabled": bool(normalized["height_targets"]) or trajectory_enabled or bool(normalized["loop"].get("enabled")) or any(normalized["post_apply"].get(key, False) for key in ("inside", "outside", "fullbody_effector"))}
     normalized["stage3"] = {"enabled": True}
     return normalized
 
@@ -1345,6 +1361,11 @@ def _foot_exchange_midpoints(contacts) -> list[int]:
             if len(following):
                 result.add((int(lift) + int(following[0])) // 2)
     return sorted(result)
+
+
+def _loop_reference_window_frames(plan: dict[str, Any], has_inside: bool) -> int:
+    inside_frames = int(plan.get("inside_source_frames") or 0) if has_inside else 0
+    return max(1, inside_frames or int(plan.get("loop", {}).get("window_frames", 1)))
 
 
 def _sample_reference_keyframes(base_json, attachments, fps, plan, warnings):
@@ -1371,18 +1392,52 @@ def _sample_reference_keyframes(base_json, attachments, fps, plan, warnings):
                              parsed.target_start_frame + np.arange(motion.num_frames), dtype=np.int64)
         start = int(plan.get("output_start_frame") or 0)
         end = start + int(plan.get("output_frame_count") or plan.get("target_frame_count") or motion.num_frames)
+        if plan.get("loop", {}).get("enabled"):
+            end = start + _loop_reference_window_frames(plan, has_inside=True)
         available = np.flatnonzero((targets >= start) & (targets < end))
         if len(available) == 0:
             raise ValueError("Inside reference has no frames overlapping the generation range.")
-        uniform = available[np.rint(np.linspace(0, len(available) - 1, min(count, len(available)))).astype(np.int64)]
-        foot_frames = [index for index in _foot_exchange_midpoints(motion.foot_contacts) if index in available]
-        if mode != "uniform" and not foot_frames:
+        cycle_frames = int(plan.get("inside_cycle_frames") or 0)
+        cycle_ranges = []
+        if cycle_frames > 0:
+            first_cycle = max(0, int((int(targets[available].min()) - start) // cycle_frames))
+            last_cycle = max(0, int((int(targets[available].max()) - start) // cycle_frames))
+            cycle_ranges = [
+                (start + cycle * cycle_frames, start + (cycle + 1) * cycle_frames)
+                for cycle in range(first_cycle, last_cycle + 1)
+            ]
+        else:
+            cycle_ranges = [(int(targets[available].min()), int(targets[available].max()) + 1)]
+
+        foot_exchange_indices = set(_foot_exchange_midpoints(motion.foot_contacts))
+        selected_indices = set()
+        missing_foot_events = False
+        for cycle_start, cycle_end in cycle_ranges:
+            cycle_available = np.asarray([
+                index for index in available
+                if cycle_start <= int(targets[index]) < cycle_end
+            ], dtype=np.int64)
+            if len(cycle_available) == 0:
+                continue
+            uniform = cycle_available[
+                np.rint(np.linspace(0, len(cycle_available) - 1, min(count, len(cycle_available)))).astype(np.int64)
+            ]
+            foot_frames = [
+                index for index in foot_exchange_indices
+                if index in set(cycle_available.tolist())
+            ]
+            if mode != "uniform" and not foot_frames:
+                missing_foot_events = True
+            selected_indices.update(
+                foot_frames if mode == "foot_exchange" and foot_frames else uniform.tolist()
+            )
+            if mode == "mixed":
+                selected_indices.update(foot_frames)
+        if missing_foot_events:
             message = "Inside foot-exchange events could not be resolved; using uniform reference keyframes."
             warnings.append(message)
             _out({"status": "progress", "message": "Warning: " + message})
-        selected = sorted(int(index) for index in (
-            set(foot_frames if mode == "foot_exchange" and foot_frames else uniform) |
-            (set(foot_frames) if mode == "mixed" else set())))
+        selected = sorted(int(index) for index in selected_indices)
         # Keep dense source motion for velocity encoding; only conditioning is sparse.
         item["source_frame_indices"] = selected
     return json.dumps(records, separators=(",", ":"))
@@ -1618,122 +1673,406 @@ def _apply_outside_clip_anchor_offsets(
     return json.dumps(records, separators=(",", ":"))
 
 
-def _loop_clip_constraints(output: dict, model: Any, plan: dict[str, Any], attachments: list[bytes], warnings=None) -> tuple[list[dict], int]:
-    """Use Stage 2's opening body window as the aligned loop-tail reference."""
-    loop = plan.get("loop", {})
-    if not loop.get("enabled"):
-        return [], 0
-    motion = parse_kmb1(_build_generate_flatbuffer_payload(model, output, sample_index=0))
-    motion = _override_reference_heading(motion, plan.get("trajectory", {}))
-    source_start = int(plan.get("output_start_frame") or 0)
-    core_count = int(plan.get("output_frame_count") or motion.num_frames - source_start)
-    requested_window = int(loop.get("window_frames", 1))
-    requested_samples = int(loop.get("sample_count", 2))
-    # A single uniform sample still represents a complete window: it is the
-    # semantic seam anchor, so it must land on the terminal frame rather than
-    # shrinking the requested window to one frame.  With two or more samples
-    # the shared seam frame accounts for one endpoint, preserving the existing
-    # overlap budget.
-    sample_span = max(1, requested_samples - 1)
-    max_window = max(1, core_count * sample_span // requested_samples)
-    window_count = min(requested_window, max_window, motion.num_frames - source_start)
-    if window_count < requested_window:
-        message = f"Loop window reduced from {requested_window} to {window_count} model frames for {core_count} output frames and {requested_samples} samples."
-        if warnings is not None:
-            warnings.append(message)
-        _out({"status": "progress", "message": "Warning: " + message})
-    sample_count = min(requested_samples, window_count)
-    if window_count <= 0 or sample_count <= 0:
-        return [], 0
-    destination_start = source_start + core_count - 1
-    root_index = next((index for index, parent in enumerate(motion.joint_parents) if int(parent) < 0), 0)
-    # Loop uses the terminal frame as its single-point seam anchor.  For two
-    # or more samples the uniform set spans the complete window, including
-    # both frame 0 and frame ``window_count - 1``.  Keeping the one-sample
-    # rule explicit avoids accidentally treating the first frame as a loop
-    # tail constraint when there is no second sample to cover the tail.
-    offsets = _uniform_window_sample_indices(
-        window_count,
-        sample_count,
-        single_index=window_count - 1,
-    )
-    source_indices = source_start + np.arange(window_count)
-    seam_channels = loop.get("seam_channels")
-    if seam_channels is None:
-        lock_position_axes = [bool(loop.get(f"lock_position_{axis}", False)) for axis in "xyz"]
-    else:
-        lock_position_axes = [f"position{axis.upper()}" in seam_channels for axis in "xyz"]
-    source_root = motion.root_positions[source_start]
-    destination_root = motion.root_positions[destination_start].copy()
-    for axis in range(3):
-        if lock_position_axes[axis]:
-            destination_root[axis] = source_root[axis]
+def _root_yaw(motion: KmbMotion, frame: int) -> float:
     from scipy.spatial.transform import Rotation
 
-    source_rotation = Rotation.from_quat(motion.local_rot_quats[source_start, root_index, [1, 2, 3, 0]])
-    destination_rotation = Rotation.from_quat(motion.local_rot_quats[destination_start, root_index, [1, 2, 3, 0]])
-    source_yaw = math.atan2(source_rotation.as_matrix()[0, 2], source_rotation.as_matrix()[2, 2])
-    destination_yaw = math.atan2(destination_rotation.as_matrix()[0, 2], destination_rotation.as_matrix()[2, 2])
-    source_tilt = (Rotation.from_euler("y", -source_yaw) * source_rotation).as_euler("zxy")
-    destination_tilt = (Rotation.from_euler("y", -destination_yaw) * destination_rotation).as_euler("zxy")
-    destination_rotation = Rotation.from_euler("y", source_yaw if loop.get("lock_rotation_y") else destination_yaw) * Rotation.from_euler("zxy", [
-        source_tilt[0] if loop.get("lock_rotation_z") else destination_tilt[0],
-        source_tilt[1] if loop.get("lock_rotation_x") else destination_tilt[1], 0.0,
-    ])
-    rotation = (destination_rotation * source_rotation.inv()).as_matrix().astype(np.float32)
-    window = KmbMotion(
-        payload=b"",
-        model_name=motion.model_name,
-        fps=motion.fps,
-        joint_names=motion.joint_names,
-        joint_parents=motion.joint_parents,
-        root_positions=motion.root_positions[source_indices].copy(),
-        local_rot_quats=motion.local_rot_quats[source_indices].copy(),
-        foot_contacts=motion.foot_contacts[source_indices].copy() if motion.foot_contacts is not None else None,
+    root_index = next((index for index, parent in enumerate(motion.joint_parents) if parent < 0), 0)
+    rotation = Rotation.from_quat(motion.local_rot_quats[frame, root_index, [1, 2, 3, 0]])
+    matrix = rotation.as_matrix()
+    return math.atan2(matrix[0, 2], matrix[2, 2])
+
+
+def _loop_tile_transform(
+    stage2_motion: KmbMotion,
+    source_anchor: np.ndarray,
+    source_yaw: float,
+    destination_frame: int,
+    loop: dict,
+):
+    from scipy.spatial.transform import Rotation
+
+    destination_frame = min(max(0, int(destination_frame)), stage2_motion.num_frames - 1)
+    destination_yaw = _root_yaw(stage2_motion, destination_frame)
+    seam_channels = loop.get("seam_channels")
+    position_axes = (
+        [bool(loop.get(f"lock_position_{axis}", False)) for axis in "xyz"]
+        if seam_channels is None else [f"position{axis.upper()}" in seam_channels for axis in "xyz"]
     )
+    lock_heading = bool(loop.get("lock_rotation_y", False)) if seam_channels is None else "RotationY" in seam_channels
+    destination_anchor = stage2_motion.root_positions[destination_frame].copy()
+    for axis, locked in enumerate(position_axes):
+        if locked:
+            destination_anchor[axis] = source_anchor[axis]
+    if lock_heading:
+        destination_yaw = source_yaw
+    delta_yaw = destination_yaw - source_yaw
+    rotation = Rotation.from_euler("y", delta_yaw).as_matrix().astype(np.float32)
+    offset = destination_anchor - rotation @ source_anchor
+    return rotation, offset.astype(np.float32), delta_yaw
+
+
+def _build_stage2_loop_window(stage2_motion: KmbMotion, plan: dict[str, Any], attachments: list[bytes], fps: float):
+    loop = plan.get("loop", {})
+    source_start = int(plan.get("output_start_frame") or 0)
+    requested_window = int(loop.get("window_frames", 1))
+    window_count = min(requested_window, max(0, stage2_motion.num_frames - source_start))
+    if window_count <= 0:
+        return None
+    requested_samples = min(int(loop.get("sample_count", 2)), window_count)
+    sample_indices = _uniform_window_sample_indices(
+        window_count, requested_samples, single_index=window_count - 1)
+    indices = np.arange(source_start, source_start + window_count)
+    window = KmbMotion(
+        payload=b"", model_name=stage2_motion.model_name, fps=stage2_motion.fps,
+        joint_names=stage2_motion.joint_names, joint_parents=stage2_motion.joint_parents,
+        root_positions=stage2_motion.root_positions[indices].copy(),
+        local_rot_quats=stage2_motion.local_rot_quats[indices].copy(),
+        foot_contacts=stage2_motion.foot_contacts[indices].copy() if stage2_motion.foot_contacts is not None else None,
+    )
+    seam_channels = loop.get("seam_channels")
     if seam_channels is None:
-        # Inspector-authored requests retain their pre-existing full-mask behavior.
-        mask = {
-            "root_position": [True, True, True],
-            "root_heading": True,
-            "root_rotation": True,
-            "joints": [
-                {"joint_name": name, "position": [True, True, True], "rotation": True}
-                for index, name in enumerate(motion.joint_names)
-                if index != root_index
-            ],
-        }
+        position_axes = [bool(loop.get(f"lock_position_{axis}", False)) for axis in "xyz"]
+        lock_heading = bool(loop.get("lock_rotation_y", False))
     else:
-        # Body pose continuity is an invariant of loop generation. The
-        # explicit seam channel list only configures optional root channels.
-        lock_pose = True
-        lock_root_heading = "RotationY" in seam_channels
-        mask = {
-            "root_position": [f"position{axis.upper()}" in seam_channels for axis in "xyz"],
-            "root_heading": lock_root_heading,
-            "root_rotation": False,
-            "joints": [
-                {"joint_name": name, "position": [False, False, False], "rotation": True}
-                for index, name in enumerate(motion.joint_names)
-                if index != root_index and lock_pose
-            ],
-        }
-    result = []
-    tail = _transform_kmb_motion(window, rotation, destination_root - rotation @ source_root)
-    for reference, start, purpose in ((window, source_start, "loop_begin"), (tail, destination_start, "loop_end")):
-        attachment_index = len(attachments)
-        attachments.append(encode_kmb1(reference))
-        result.append({
-            "type": "clip", "format": "kmb_attachment_v1", "attachment": attachment_index,
-            "start_time": start / float(motion.fps),
-            "duration": window_count / float(motion.fps), "purpose": purpose, "mask": mask,
-            "anchor_source_frame": source_start,
-            "source_start_frame": source_start,
-            "source_end_frame_exclusive": source_start + window_count,
-            "source_frame_indices": [int(index) for index in offsets],
-            "target_frame_indices": list(range(start, start + window_count)),
-        })
-    return result, window_count - 1
+        position_axes = [f"position{axis.upper()}" in seam_channels for axis in "xyz"]
+        lock_heading = "RotationY" in seam_channels
+    root_index = next((index for index, parent in enumerate(stage2_motion.joint_parents) if parent < 0), 0)
+    mask = {
+        "root_position": position_axes,
+        "root_heading": lock_heading,
+        "root_rotation": False,
+        "joints": [
+            {"joint_name": name, "position": [False, False, False], "rotation": True}
+            for index, name in enumerate(stage2_motion.joint_names) if index != root_index
+        ],
+    }
+    attachment = len(attachments)
+    attachments.append(encode_kmb1(window))
+    return {
+        "type": "clip", "format": "kmb_attachment_v1", "attachment": attachment,
+        "start_time": source_start / fps, "duration": window_count / fps,
+        "purpose": "loop_window", "mask": mask,
+        "source_frame_indices": [int(index) for index in sample_indices],
+        "target_frame_indices": list(range(source_start, source_start + window_count)),
+    }
+
+
+def _transform_constraint_values(item: dict, rotation: np.ndarray, offset: np.ndarray, delta_yaw: float, frame_count: int):
+    from scipy.spatial.transform import Rotation
+
+    rotation_2d = rotation[np.ix_([0, 2], [0, 2])]
+    for key in ("root_positions", "target_positions"):
+        values = item.get(key)
+        if isinstance(values, list) and len(values) == frame_count:
+            points = np.asarray(values, dtype=np.float32)
+            if points.ndim == 2 and points.shape[1] == 3:
+                item[key] = (points @ rotation.T + offset).tolist()
+    values = item.get("smooth_root_2d")
+    if isinstance(values, list) and len(values) == frame_count:
+        points = np.asarray(values, dtype=np.float32)
+        if points.ndim == 2 and points.shape[1] == 2:
+            item["smooth_root_2d"] = (points @ rotation_2d.T + offset[[0, 2]]).tolist()
+    values = item.get("global_root_heading")
+    if isinstance(values, list) and len(values) == frame_count:
+        headings = np.asarray(values, dtype=np.float32)
+        if headings.ndim == 2 and headings.shape[1] == 2:
+            item["global_root_heading"] = (headings @ rotation_2d.T).tolist()
+    values = item.get("local_joints_rot")
+    if isinstance(values, list) and len(values) == frame_count:
+        local_rotations = np.asarray(values, dtype=np.float32)
+        if local_rotations.ndim == 3 and local_rotations.shape[2] == 3 and local_rotations.shape[1] > 0:
+            yaw_rotation = Rotation.from_euler("y", delta_yaw)
+            root_rotations = Rotation.from_rotvec(local_rotations[:, 0, :])
+            local_rotations[:, 0, :] = (yaw_rotation * root_rotations).as_rotvec()
+            item["local_joints_rot"] = local_rotations.tolist()
+
+
+def _rewrite_constraint_window(
+    item: dict,
+    source_start: int,
+    source_end: int,
+    target_start: int,
+    attachments: list[bytes],
+    fps: float,
+    transform: tuple[np.ndarray, np.ndarray, float] | None = None,
+):
+    frames = item.get("frame_indices")
+    if item.get("type") == "clip":
+        parsed = parse_kmb_clip(item, tuple(attachments), fps)
+        motion = parsed.motion
+        target_frames = np.asarray(
+            parsed.target_frame_indices if parsed.target_frame_indices is not None else
+            parsed.target_start_frame + np.arange(motion.num_frames), dtype=np.int64)
+        rows = np.flatnonzero((target_frames >= source_start) & (target_frames < source_end))
+        if rows.size == 0:
+            return None
+        selected = clip_source_frame_indices(item, motion.num_frames)
+        row_map = {int(old): index for index, old in enumerate(rows.tolist())}
+        selected_rows = [row_map[index] for index in selected if index in row_map]
+        if not selected_rows:
+            return None
+        target_indices = target_start + target_frames[rows] - source_start
+        subset = KmbMotion(
+            payload=b"", model_name=motion.model_name, fps=motion.fps,
+            joint_names=motion.joint_names, joint_parents=motion.joint_parents,
+            root_positions=motion.root_positions[rows].copy(),
+            local_rot_quats=motion.local_rot_quats[rows].copy(),
+            foot_contacts=motion.foot_contacts[rows].copy() if motion.foot_contacts is not None else None,
+        )
+        if transform is not None:
+            subset = _transform_kmb_motion(subset, transform[0], transform[1])
+        result = dict(item)
+        result["attachment"] = len(attachments)
+        attachments.append(encode_kmb1(subset))
+        result["start_time"] = int(target_indices[0]) / fps
+        result["duration"] = len(rows) / fps
+        result["target_frame_indices"] = target_indices.tolist()
+        result["source_frame_indices"] = selected_rows
+        if "source_start_frame" in result:
+            result["source_start_frame"] = int(target_indices[0])
+        if "source_end_frame_exclusive" in result:
+            result["source_end_frame_exclusive"] = int(target_indices[-1]) + 1
+        return result
+
+    if not isinstance(frames, list):
+        return None
+    rows = [index for index, frame in enumerate(frames) if source_start <= int(frame) < source_end]
+    if not rows:
+        return None
+    target_frames = [target_start + int(frames[index]) - source_start for index in rows]
+    result = copy.deepcopy(item)
+    for key, values in item.items():
+        if key == "frame_indices":
+            continue
+        if isinstance(values, list) and len(values) == len(frames):
+            result[key] = [copy.deepcopy(values[index]) for index in rows]
+    result["frame_indices"] = target_frames
+    if transform is not None:
+        _transform_constraint_values(result, transform[0], transform[1], transform[2], len(rows))
+    return result
+
+
+def _rewrite_constraint_outside_window(item: dict, window_start: int, window_end: int, attachments: list[bytes], fps: float):
+    if item.get("purpose") in ("outside_in", "outside_out"):
+        return item
+    frames = item.get("frame_indices")
+    if item.get("type") == "clip":
+        parsed = parse_kmb_clip(item, tuple(attachments), fps)
+        target_frames = parsed.target_frame_indices if parsed.target_frame_indices is not None else tuple(
+            parsed.target_start_frame + index for index in range(parsed.motion.num_frames))
+        selected_rows = [index for index, frame in enumerate(target_frames) if frame < window_start or frame >= window_end]
+        if not selected_rows:
+            return None
+        result = _rewrite_constraint_rows(item, selected_rows, list(target_frames), attachments, fps)
+        return result
+    if not isinstance(frames, list):
+        return item
+    rows = [index for index, frame in enumerate(frames) if int(frame) < window_start or int(frame) >= window_end]
+    if not rows:
+        return None
+    result = copy.deepcopy(item)
+    for key, values in item.items():
+        if key == "frame_indices":
+            continue
+        if isinstance(values, list) and len(values) == len(frames):
+            result[key] = [copy.deepcopy(values[index]) for index in rows]
+    result["frame_indices"] = [int(frames[index]) for index in rows]
+    return result
+
+
+def _rewrite_constraint_rows(item: dict, rows: list[int], target_frames: list[int], attachments: list[bytes], fps: float):
+    parsed = parse_kmb_clip(item, tuple(attachments), fps)
+    motion = parsed.motion
+    subset = KmbMotion(
+        payload=b"", model_name=motion.model_name, fps=motion.fps,
+        joint_names=motion.joint_names, joint_parents=motion.joint_parents,
+        root_positions=motion.root_positions[rows].copy(),
+        local_rot_quats=motion.local_rot_quats[rows].copy(),
+        foot_contacts=motion.foot_contacts[rows].copy() if motion.foot_contacts is not None else None,
+    )
+    result = dict(item)
+    result["attachment"] = len(attachments)
+    attachments.append(encode_kmb1(subset))
+    result["start_time"] = int(target_frames[rows[0]]) / fps
+    result["duration"] = len(rows) / fps
+    result["target_frame_indices"] = [int(target_frames[index]) for index in rows]
+    selected = clip_source_frame_indices(item, motion.num_frames)
+    row_map = {old: index for index, old in enumerate(rows)}
+    result["source_frame_indices"] = [row_map[index] for index in selected if index in row_map]
+    if not result["source_frame_indices"]:
+        return None
+    return result
+
+
+def _repeat_loop_window_constraints(
+    base_json: str,
+    stage2_motion: KmbMotion,
+    plan: dict[str, Any],
+    attachments: list[bytes],
+    fps: float,
+    horizon_frames: int,
+) -> str:
+    """Repeat the first Inside or Stage 2 constraint window through the loop horizon."""
+    loop = plan.get("loop", {})
+    source_start = int(plan.get("output_start_frame") or 0)
+    source_records = parse_constraints(base_json) if base_json else []
+    has_inside = any(item.get("type") == "clip" and item.get("purpose") == "inside" for item in source_records)
+    window_frames = _loop_reference_window_frames(plan, has_inside)
+    window_frames = max(1, min(window_frames, horizon_frames))
+    window_end = source_start + window_frames
+
+    if not has_inside:
+        loop_window = _build_stage2_loop_window(stage2_motion, plan, attachments, fps)
+        if loop_window is not None:
+            # Explicit body poses own their frames. A Stage 2 fallback at the
+            # same frame can disagree in both height and joint rotations.
+            authored_body_frames = {
+                int(frame) for item in source_records if item.get("type") == "fullbody"
+                for frame in item.get("frame_indices", [])
+            }
+            loop_window["source_frame_indices"] = [
+                index for index in loop_window["source_frame_indices"]
+                if source_start + index not in authored_body_frames
+            ]
+            if loop_window["source_frame_indices"]:
+                source_records.append(loop_window)
+
+    templates = [
+        item for item in source_records
+        if item.get("purpose") not in ("outside_in", "outside_out") and
+        _constraint_has_frames_in_window(item, source_start, window_end, attachments, fps)
+    ]
+    if not templates:
+        raise ValueError("Loop generation could not build a constraint window from Inside or Stage 2.")
+
+    anchor_motion = None
+    anchor_row = 0
+    for item in templates:
+        if item.get("type") != "clip" or item.get("purpose") != "inside":
+            continue
+        parsed = parse_kmb_clip(item, tuple(attachments), fps)
+        targets = parsed.target_frame_indices if parsed.target_frame_indices is not None else tuple(
+            parsed.target_start_frame + index for index in range(parsed.motion.num_frames))
+        if source_start in targets:
+            anchor_motion = parsed.motion
+            anchor_row = list(targets).index(source_start)
+            break
+    if anchor_motion is None:
+        anchor_motion = stage2_motion
+        anchor_row = min(source_start, stage2_motion.num_frames - 1)
+        source_anchor = stage2_motion.root_positions[anchor_row]
+        source_yaw = _root_yaw(stage2_motion, anchor_row)
+    else:
+        source_anchor = anchor_motion.root_positions[anchor_row]
+        source_yaw = _root_yaw(anchor_motion, anchor_row)
+
+    window_end_target = source_start + max(int(horizon_frames), int(plan.get("output_frame_count") or horizon_frames))
+    tiled_records = []
+    for item in source_records:
+        preserved = _rewrite_constraint_outside_window(item, source_start, window_end_target, attachments, fps)
+        if preserved is not None:
+            tiled_records.append(preserved)
+
+    tile_starts = range(source_start, window_end_target, window_frames)
+    for destination_start in tile_starts:
+        tile_count = min(window_frames, window_end_target - destination_start)
+        destination_frame = min(destination_start, stage2_motion.num_frames - 1)
+        transform = _loop_tile_transform(stage2_motion, source_anchor, source_yaw, destination_frame, loop)
+        for item in templates:
+            rewritten = _rewrite_constraint_window(
+                item, source_start, source_start + tile_count, destination_start,
+                attachments, fps, transform)
+            if rewritten is not None:
+                tiled_records.append(rewritten)
+    return json.dumps(tiled_records, separators=(",", ":"))
+
+
+def _loop_motion_from_authored_fullbody(
+    stage2_motion: KmbMotion,
+    constraints_json: str,
+    plan: dict[str, Any],
+) -> KmbMotion:
+    """Use authored FullBody XZ displacement for loop re-anchoring.
+
+    Loop-only requests still need Stage 2 to solve a horizon, but Stage 2's
+    model path is not an authored planar trajectory. Reusing that path for tile
+    transforms can amplify model drift into the final Clip. When FullBody root
+    anchors exist, use their first-to-last XZ delta per cycle and retain Stage
+    2's Y and root orientation samples.
+    """
+    records = parse_constraints(constraints_json) if constraints_json else []
+    points = []
+    for item in records:
+        if item.get("type") != "fullbody":
+            continue
+        frames = item.get("frame_indices")
+        roots = item.get("root_positions")
+        if not isinstance(frames, list) or not isinstance(roots, list) or len(frames) != len(roots):
+            continue
+        for frame, root in zip(frames, roots):
+            if isinstance(root, list) and len(root) >= 3:
+                try:
+                    points.append((int(frame), np.asarray(root[:3], dtype=np.float32)))
+                except (TypeError, ValueError):
+                    continue
+    if len(points) < 2:
+        return stage2_motion
+    points.sort(key=lambda item: item[0])
+    first, last = points[0][1], points[-1][1]
+    delta_xz = last[[0, 2]] - first[[0, 2]]
+    cycle_frames = max(1, _loop_reference_window_frames(plan, any(
+        item.get("type") == "clip" and item.get("purpose") == "inside"
+        for item in records
+    )))
+    roots = np.asarray(stage2_motion.root_positions, dtype=np.float32).copy()
+    base_xz = roots[0, [0, 2]].copy()
+    for frame in range(len(roots)):
+        cycle, offset = divmod(frame, cycle_frames)
+        phase = offset / float(max(1, cycle_frames - 1))
+        roots[frame, [0, 2]] = base_xz + (cycle + phase) * delta_xz
+    return KmbMotion(
+        payload=b"",
+        model_name=stage2_motion.model_name,
+        fps=stage2_motion.fps,
+        joint_names=stage2_motion.joint_names,
+        joint_parents=stage2_motion.joint_parents,
+        root_positions=roots,
+        local_rot_quats=stage2_motion.local_rot_quats,
+        foot_contacts=stage2_motion.foot_contacts,
+    )
+
+
+def _suppress_inside_root_xz_when_fullbody(base_json: str) -> str:
+    """Give authored FullBody root anchors priority over Inside root XZ."""
+    records = parse_constraints(base_json) if base_json else []
+    if not any(item.get("type") == "fullbody" for item in records):
+        return base_json
+    changed = False
+    for item in records:
+        if item.get("type") != "clip" or item.get("purpose") != "inside":
+            continue
+        mask = item.get("mask")
+        if not isinstance(mask, dict):
+            continue
+        root_position = list(mask.get("root_position", [True, True, True]))
+        if len(root_position) != 3:
+            continue
+        if root_position[0] or root_position[2]:
+            root_position[0] = False
+            root_position[2] = False
+            mask["root_position"] = root_position
+            changed = True
+    return json.dumps(records, separators=(",", ":")) if changed else base_json
+
+
+def _constraint_has_frames_in_window(item: dict, start: int, end: int, attachments: list[bytes], fps: float) -> bool:
+    if item.get("type") == "clip":
+        parsed = parse_kmb_clip(item, tuple(attachments), fps)
+        target_frames = parsed.target_frame_indices if parsed.target_frame_indices is not None else tuple(
+            parsed.target_start_frame + index for index in range(parsed.motion.num_frames))
+    else:
+        target_frames = item.get("frame_indices", [])
+    return any(start <= int(frame) < end for frame in target_frames)
 
 
 def _uniform_window_sample_indices(
@@ -1838,6 +2177,34 @@ def _debug_constraint_records(constraints_json, attachments, fps):
     return json.dumps(result, separators=(",", ":"))
 
 
+def _inside_start_reference_constraint(records, attachments, fps, output_start_frame):
+    """Build a one-frame FullBody reference from the first Inside source frame."""
+    from scipy.spatial.transform import Rotation
+
+    for item in records:
+        if item.get("type") != "clip" or item.get("purpose") != "inside":
+            continue
+        parsed = parse_kmb_clip(item, tuple(attachments), fps)
+        motion = parsed.motion
+        if motion.num_frames <= 0:
+            continue
+        targets = parsed.target_frame_indices
+        first_target = int(targets[0]) if targets is not None and len(targets) else int(parsed.target_start_frame)
+        if first_target != int(output_start_frame):
+            raise ValueError(
+                "Inside first-frame reference must begin at stage_plan.output_start_frame."
+            )
+        rotations = Rotation.from_quat(motion.local_rot_quats[0][..., [1, 2, 3, 0]])
+        return {
+            "type": "fullbody",
+            "frame_indices": [int(output_start_frame)],
+            "root_positions": [np.asarray(motion.root_positions[0], dtype=np.float32).tolist()],
+            "local_joints_rot": [rotations.as_rotvec().astype(np.float32).tolist()],
+            "purpose": "inside_start_reference",
+        }
+    return None
+
+
 def _slice_debug_constraints(records_json, start_frame, frame_count):
     result = []
     for item in parse_constraints(records_json):
@@ -1914,6 +2281,19 @@ def _execute_generation_plan(
     artifacts: list[GenerationArtifact] = []
 
     base_frame_count = int(plan.get("target_frame_count") or seconds_to_frame_count(float(request.get("duration", 5.0)), float(model.fps)))
+    output_start_frame = int(plan.get("output_start_frame") or 0)
+    output_frame_count = int(plan.get("output_frame_count") or max(1, base_frame_count - output_start_frame))
+    loop_enabled = bool(plan.get("loop", {}).get("enabled", False))
+    records = parse_constraints(base_constraints_json)
+    has_inside = any(item.get("type") == "clip" and item.get("purpose") == "inside" for item in records)
+    if loop_enabled:
+        minimum_loop_frames = seconds_to_frame_count(3.0, float(model.fps)) + 1
+        reference_window_frames = _loop_reference_window_frames(plan, has_inside)
+        minimum_horizon_frames = max(output_frame_count, minimum_loop_frames)
+        loop_horizon_frames = math.ceil(minimum_horizon_frames / reference_window_frames) * reference_window_frames
+    else:
+        loop_horizon_frames = output_frame_count
+    generation_horizon_frame_count = max(base_frame_count, output_start_frame + loop_horizon_frames)
 
     def run(name: str, constraints_json: str, purpose: str, frame_count: int = base_frame_count) -> dict:
         if cancel_event is not None and cancel_event.is_set():
@@ -1944,15 +2324,26 @@ def _execute_generation_plan(
     stage2_enabled = bool(stage2.get("enabled", True))
     walking_distance: float | None = None
     stage1_output = None
-    records = parse_constraints(base_constraints_json)
     deferred_types = ("fullbody", "end-effector", "left-hand", "right-hand", "left-foot", "right-foot")
-    immediate_json = json.dumps([
+    immediate_records = [
         item for item in records
         if not (item.get("type") == "clip" and item.get("post_apply") is True)
         and not (post_apply.get("fullbody_effector") and item.get("type") in deferred_types)
-    ], separators=(",", ":"))
+    ]
+    if plan.get("inside_start_reference") and has_inside:
+        inside_anchor = _inside_start_reference_constraint(
+            records,
+            stage_attachments,
+            float(model.fps),
+            output_start_frame,
+        )
+        if inside_anchor is not None:
+            immediate_records.append(inside_anchor)
+    immediate_json = json.dumps(immediate_records, separators=(",", ":"))
     if stage1_enabled:
-        stage1_output = run("Stage 1", immediate_json, "walking_distance")
+        stage1_output = run(
+            "Stage 1", immediate_json, "walking_distance",
+            generation_horizon_frame_count if loop_enabled else base_frame_count)
         walking_distance = _output_walking_distance(_crop_planned_output(plan, stage1_output))
 
     stage2_json = immediate_json
@@ -1972,7 +2363,9 @@ def _execute_generation_plan(
 
     stage2_output = None
     if stage2_enabled:
-        stage2_output = run("Stage 2", stage2_json, "trajectory_loop")
+        stage2_output = run(
+            "Stage 2", stage2_json, "trajectory_loop",
+            generation_horizon_frame_count if loop_enabled else base_frame_count)
 
     # Deferred references join the measured trajectory only for the final pass.
     final_json = base_constraints_json
@@ -1986,7 +2379,13 @@ def _execute_generation_plan(
     )):
         stage2_kmb_motion = parse_kmb1(_build_generate_flatbuffer_payload(model, stage2_output, sample_index=0))
         stage2_kmb_motion = _override_reference_heading(stage2_kmb_motion, trajectory)
-    if trajectory_output is not None:
+    # A loop requires Stage 2 to solve/repeat a horizon, but loop-only requests
+    # do not thereby request a new Root2D path.  Replacing authored Root2D with
+    # the model's Stage 2 path here made a curved/generated path become a final
+    # position constraint even when the caller supplied no trajectory.  Keep
+    # Root2D owned by an explicit trajectory; authored Root2D records remain in
+    # final_json and are handled by the normal loop-window repetition below.
+    if trajectory_output is not None and trajectory_enabled:
         root_constraint = _output_root2d_constraint(trajectory_output)
         if root_constraint is not None and trajectory.get("override_heading"):
             angle = math.radians(float(trajectory.get("heading_degrees", 0.0)))
@@ -2004,30 +2403,39 @@ def _execute_generation_plan(
             )
         if post_apply.get("fullbody_effector", False):
             final_json = _replace_fullbody_root_tracks(final_json, stage2_kmb_motion)
-    loop_padding = 0
-    if stage2_output is not None and bool(plan.get("loop", {}).get("enabled", False)):
-        loop_constraints, loop_padding = _loop_clip_constraints(stage2_output, model, plan, stage_attachments, warnings)
-        loop_frames = {item["target_frame_indices"][index] for item in loop_constraints for index in item["source_frame_indices"]}
-        final_records = parse_constraints(final_json)
-        for item in final_records:
-            if item.get("type") != "root2d":
-                continue
-            keep = [index for index, frame in enumerate(item.get("frame_indices", [])) if frame not in loop_frames]
-            for key in ("frame_indices", "smooth_root_2d", "global_root_heading"):
-                if key in item:
-                    item[key] = [item[key][index] for index in keep]
-        final_json = json.dumps(loop_constraints + [item for item in final_records if item.get("type") != "root2d" or item.get("frame_indices")], separators=(",", ":"))
+    if not trajectory_enabled:
+        final_json = _suppress_inside_root_xz_when_fullbody(final_json)
+    if stage2_output is not None and loop_enabled:
+        stage2_loop_motion = parse_kmb1(_build_generate_flatbuffer_payload(model, stage2_output, sample_index=0))
+        stage2_loop_motion = _override_reference_heading(stage2_loop_motion, trajectory)
+        if not trajectory_enabled:
+            stage2_loop_motion = _loop_motion_from_authored_fullbody(
+                stage2_loop_motion, final_json, plan
+            )
+        final_json = _repeat_loop_window_constraints(
+            final_json, stage2_loop_motion, plan, stage_attachments,
+            float(model.fps), loop_horizon_frames)
 
-    output = run("Stage 3", final_json, "final", base_frame_count + loop_padding)
+    if plan["height_targets"]:
+        if stage2_output is None:
+            raise ValueError("Height constraints require Stage 2 output.")
+        height_motion = parse_kmb1(_build_generate_flatbuffer_payload(model, stage2_output, sample_index=0))
+        final_json = apply_height_targets(final_json, height_motion, plan["height_targets"],
+                                          stage_attachments, float(model.fps))
+
+    output = run(
+        "Stage 3", final_json, "final",
+        generation_horizon_frame_count if loop_enabled else base_frame_count)
 
     output = dict(output)
     output["_generation_artifacts"] = artifacts
     output["_walking_distance"] = walking_distance
     output["_generation_warnings"] = warnings
-    if loop_padding:
-        # Loop padding extends the tail; keep the original visible opening.
-        output["_output_range"] = (int(plan.get("output_start_frame") or 0),
-                                   int(plan.get("output_frame_count") or base_frame_count))
+    if loop_enabled and generation_horizon_frame_count > base_frame_count:
+        output["_output_range"] = (
+            output_start_frame,
+            output_frame_count,
+        )
     return output, artifacts, walking_distance
 
 

@@ -24,6 +24,211 @@ from kimodo.model import kimodo_model
 
 
 class QuickServerProtocolV2Tests(unittest.TestCase):
+    def test_height_runs_stage2_then_conditions_stage3_y_with_root2d_on_the_same_frames(self):
+        motion = self._small_kmb(6)
+        motion.root_positions[:, 1] = np.arange(6) * 0.1 + 0.8
+        calls, attachments = [], []
+
+        def invoke(name, constraints_json, purpose, frame_count):
+            calls.append((name, json.loads(constraints_json)))
+            return {"root_positions": motion.root_positions[None].copy(),
+                    "posed_joints": np.zeros((1, frame_count, 2, 3), dtype=np.float32)}
+
+        request = {"duration": 6 / 30, "stage_plan": {
+            "target_frame_count": 6, "output_start_frame": 1, "output_frame_count": 4,
+            "height_targets": [{"frame": 1, "offset_y": 0.5}, {"frame": 4, "offset_y": -0.25}],
+        }}
+        root2d = {"type": "root2d", "frame_indices": [1, 4],
+                  "smooth_root_2d": [[1, 2], [4, 5]],
+                  "global_root_heading": [[1, 0], [1, 0]]}
+        with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(motion)):
+            kimodo_runtime._execute_generation_plan(request, SimpleNamespace(fps=30.), json.dumps([root2d]),
+                                                    invoke, stage_attachments=attachments)
+        self.assertEqual([name for name, _ in calls], ["Stage 2", "Stage 3"])
+        self.assertFalse(any(item.get("purpose") == "height" for item in calls[0][1]))
+        final = calls[1][1]
+        planar = next(item for item in final if item["type"] == "root2d")
+        self.assertIn(1, planar["frame_indices"])
+        self.assertIn(4, planar["frame_indices"])
+        height = next(item for item in final if item.get("purpose") == "height")
+        self.assertEqual(height["target_frame_indices"], [1, 4])
+        self.assertEqual(height["mask"]["root_position"], [False, True, False])
+        self.assertFalse(height["mask"]["root_heading"])
+        lifted = parse_kmb_clip(height, tuple(attachments), 30.).motion
+        np.testing.assert_allclose(lifted.root_positions[:, 1], motion.root_positions[[1, 4], 1] + [0.5, -0.25])
+        np.testing.assert_array_equal(lifted.root_positions[:, [0, 2]], motion.root_positions[[1, 4]][:, [0, 2]])
+        np.testing.assert_array_equal(lifted.local_rot_quats, motion.local_rot_quats[[1, 4]])
+
+    def test_height_updates_overlapping_pose_y_without_mutating_sources(self):
+        from core.height_constraints import apply_height_targets
+        motion = self._small_kmb(4)
+        motion.root_positions[:, 1] = 0.9
+        source = self._small_kmb(2)
+        source.root_positions[:, 1] = 12
+        original = encode_kmb1(source)
+        attachments = [original]
+        clip = {"type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+                "start_time": 0., "duration": 2 / 30, "target_frame_indices": [1, 2]}
+        pose = {"type": "fullbody", "frame_indices": [1, 2], "root_positions": [[3, 10, 4], [5, 11, 6]]}
+        records = json.loads(apply_height_targets(json.dumps([pose, clip]), motion,
+                            [{"frame": 1, "offset_y": 0.6}], attachments, 30.))
+        np.testing.assert_allclose(records[0]["root_positions"], [[3, 1.5, 4], [5, 11, 6]])
+        updated = parse_kmb_clip(records[1], tuple(attachments), 30.).motion
+        np.testing.assert_allclose(updated.root_positions[:, 1], [1.5, 12])
+        np.testing.assert_array_equal(updated.local_rot_quats, source.local_rot_quats)
+        self.assertEqual(attachments[0], original)
+
+    def test_height_rejects_invalid_frames_values_and_conflicting_duplicates(self):
+        from core.height_constraints import normalize_height_targets
+        for value in (None, {}, [{"frame": True, "offset_y": 0}],
+                      [{"frame": 0, "offset_y": 0}], [{"frame": 5, "offset_y": 0}],
+                      [{"frame": 1.5, "offset_y": 0}], [{"frame": 1, "offset_y": True}],
+                      [{"frame": 1, "offset_y": float("nan")}], [{"frame": 1, "offset_y": float("inf")}],
+                      [{"frame": 1, "offset_y": 0}, {"frame": 1, "offset_y": 1}]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize_height_targets(value, 1, 4)
+        self.assertEqual(normalize_height_targets([{"frame": 2, "offset_y": 1}, {"frame": 2, "offset_y": 1}], 1, 4),
+                         [{"frame": 2, "offset_y": 1.0}])
+
+    def test_height_only_clip_is_not_a_planar_anchor_in_either_backend(self):
+        from kimodo.constraints import ClipConstraintSet, normalize_constraints_to_anchor
+        skeleton = SimpleNamespace(device=torch.device("cpu"), root_idx=0, hip_joint_idx=(1, 2),
+                                   nbjoints=3, bone_order_names=("root", "right", "left"),
+                                   joint_parents=torch.tensor([-1, 0, 0]))
+        def fk(local, roots):
+            offsets = torch.tensor([[0., 0., 0.], [-1., 0., 0.], [1., 0., 0.]])
+            return local, offsets @ local[:, 0].transpose(-1, -2) + roots[:, None], None
+        skeleton.fk = fk
+        rotations = torch.eye(3).repeat(1, 3, 1, 1)
+        roots = torch.tensor([[10., 2., 20.]])
+        _, positions, _ = fk(rotations, roots)
+        clip = ClipConstraintSet(skeleton, torch.tensor([0]), positions, rotations,
+                                 torch.zeros(3, 3, dtype=torch.bool), torch.tensor([], dtype=torch.long),
+                                 root_position_axes=torch.tensor([False, True, False]), root_heading=False)
+        self.assertIsNone(normalize_constraints_to_anchor([clip]))
+        motion = KmbMotion(b"", "test", 30., skeleton.bone_order_names, (-1, 0, 0), roots.numpy(),
+                           np.tile(np.asarray([1, 0, 0, 0], dtype=np.float32), (1, 3, 1)), None)
+        attachments = (encode_kmb1(motion),)
+        item = {"type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+                "start_time": 0., "duration": 1 / 30, "purpose": "height",
+                "mask": {"root_position": [False, True, False], "joints": []}}
+        value = json.dumps([item])
+        model = SimpleNamespace(device="cpu", skeleton=skeleton, motion_rep=SimpleNamespace(skeleton=skeleton))
+        normalized, result, origin = ardy_backend._normalize_fixed_clip_constraints(
+            value, attachments, model, SimpleNamespace(source_fps=30., model_name="test"))
+        self.assertIsNone(origin)
+        self.assertEqual(normalized, value)
+        self.assertEqual(result, attachments)
+
+    def test_inside_first_frame_is_a_stage2_fullbody_anchor_only(self):
+        from scipy.spatial.transform import Rotation
+
+        motion = self._small_kmb(4)
+        motion.root_positions[0] = [1.25, 0.5, -2.0]
+        motion.local_rot_quats[0, 0] = Rotation.from_euler("y", 35.0, degrees=True).as_quat()[[3, 0, 1, 2]]
+        attachments = [encode_kmb1(motion)]
+        inside = {
+            "type": "clip",
+            "format": "kmb_attachment_v1",
+            "attachment": 0,
+            "start_time": 0.0,
+            "duration": 4 / 30,
+            "purpose": "inside",
+            "post_apply": True,
+            "sampling_mode": "uniform",
+            "sample_count": 2,
+            "target_frame_indices": [0, 1, 2, 3],
+        }
+        calls = []
+
+        def invoke(name, constraints_json, purpose, frame_count):
+            calls.append((name, quickserver_cli.parse_constraints(constraints_json)))
+            return {
+                "posed_joints": np.zeros((1, frame_count, 2, 3), dtype=np.float32),
+                "root_positions": np.zeros((1, frame_count, 3), dtype=np.float32),
+            }
+
+        request = {
+            "duration": 4 / 30,
+            "stage_plan": {
+                "target_frame_count": 4,
+                "output_start_frame": 0,
+                "output_frame_count": 4,
+                "inside_start_reference": True,
+            },
+        }
+        with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(motion)):
+            kimodo_runtime._execute_generation_plan(
+                request,
+                SimpleNamespace(fps=30.0),
+                json.dumps([inside]),
+                invoke,
+                stage_attachments=attachments,
+            )
+
+        stage2 = next(records for name, records in calls if name == "Stage 2")
+        anchor = next(item for item in stage2 if item.get("purpose") == "inside_start_reference")
+        self.assertEqual(anchor["type"], "fullbody")
+        self.assertEqual(anchor["frame_indices"], [0])
+        np.testing.assert_allclose(anchor["root_positions"][0], [1.25, 0.5, -2.0])
+        self.assertEqual(len(anchor["local_joints_rot"][0]), len(motion.joint_names))
+
+        stage3 = next(records for name, records in calls if name == "Stage 3")
+        self.assertFalse(any(item.get("purpose") == "inside_start_reference" for item in stage3))
+        self.assertTrue(any(item.get("purpose") == "inside" for item in stage3))
+
+    def test_completed_task_history_is_a_lightweight_status_snapshot(self):
+        task = {
+            "task_id": "done-task",
+            "state": "done",
+            "status_message": "Generation complete.",
+            "phase": "generating",
+            "progress_current": 100,
+            "progress_total": 100,
+            "progress_rate": 12.5,
+            "eta_seconds": 0.0,
+            "request": {"prompt": "x"},
+            "attachments": (b"large-input",),
+            "response": {"status": "done"},
+            "binary": b"large-output",
+            "event": threading.Event(),
+            "cancel_event": threading.Event(),
+        }
+
+        snapshot = quickserver_cli._task_history_snapshot(task)
+
+        self.assertEqual(snapshot["task_id"], "done-task")
+        self.assertEqual(snapshot["state"], "done")
+        self.assertEqual(snapshot["progress_current"], 100)
+        self.assertNotIn("request", snapshot)
+        self.assertNotIn("attachments", snapshot)
+        self.assertNotIn("response", snapshot)
+        self.assertNotIn("binary", snapshot)
+        status = quickserver_cli._task_status_payload(snapshot)
+        self.assertEqual(status["status"], "done")
+        self.assertEqual(status["task_id"], "done-task")
+        self.assertEqual(status["progress"], "100/100")
+
+    def test_completed_task_inputs_and_response_buffers_are_released(self):
+        task = {
+            "request": {"prompt": "x"},
+            "attachments": (b"large-input",),
+            "response": {"status": "done"},
+            "binary": b"large-output",
+        }
+
+        quickserver_cli._release_completed_task_inputs(task)
+
+        self.assertEqual(task["request"], {})
+        self.assertEqual(task["attachments"], ())
+        self.assertEqual(task["response"], {"status": "done"})
+        self.assertEqual(task["binary"], b"large-output")
+
+        quickserver_cli._release_completed_task_result(task)
+
+        self.assertIsNone(task["response"])
+        self.assertIsNone(task["binary"])
+
     def test_removed_loop_protocol_field_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "generate.loop protocol field has been removed"):
             quickserver_cli._execute_generate({"loop": False}, SimpleNamespace(), threading.Event())
@@ -422,6 +627,76 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
         self.assertEqual(len(artifacts), 3)
         self.assertEqual(kimodo_runtime._motion_output_frame_count(output), 2)
 
+    def test_loop_only_does_not_promote_stage2_output_to_root2d(self):
+        """Loop solving may run Stage 2, but only explicit trajectory owns Root2D."""
+        from core.protocol.kmb_motion import encode_kmb1
+
+        stage2_motion = self._small_kmb(8)
+        output = {
+            "posed_joints": np.zeros((1, 8, 2, 3), dtype=np.float32),
+            "root_positions": stage2_motion.root_positions[None],
+        }
+        calls = []
+
+        def invoke(name, constraints, purpose, frame_count):
+            calls.append((name, json.loads(constraints)))
+            return dict(output)
+
+        request = {
+            "stage_plan": {
+                "target_frame_count": 8,
+                "loop": {"enabled": True, "window_frames": 4, "sample_count": 2},
+                "trajectory": {"enabled": False},
+            },
+        }
+        with patch.object(
+            kimodo_runtime,
+            "_build_generate_flatbuffer_payload",
+            return_value=encode_kmb1(stage2_motion),
+        ):
+            result, _, _ = kimodo_runtime._execute_generation_plan(
+                request,
+                SimpleNamespace(fps=30.0),
+                "[]",
+                invoke,
+            )
+
+        self.assertEqual([name for name, _ in calls], ["Stage 2", "Stage 3"])
+        self.assertFalse(any(item.get("type") == "root2d" for item in calls[-1][1]))
+        self.assertEqual(kimodo_runtime._motion_output_frame_count(result), 8)
+
+    def test_loop_only_reanchors_from_fullbody_xz_delta_instead_of_stage2_curve(self):
+        motion = self._small_kmb(80)
+        motion.root_positions[:, 0] = np.linspace(0.0, 0.1, 80)
+        motion.root_positions[:, 2] = np.linspace(0.0, 2.0, 80)
+        constraints = [{
+            "type": "fullbody",
+            "frame_indices": [0, 20, 39],
+            "root_positions": [[0.0, 1.0, 0.0], [0.03, 0.9, 0.6], [0.0, 0.8, 1.2]],
+            "local_joints_rot": [[[0.0, 0.0, 0.0]] for _ in range(3)],
+        }]
+        plan = {"loop": {"enabled": True, "window_frames": 40, "sample_count": 2}}
+        actual = kimodo_runtime._loop_motion_from_authored_fullbody(
+            motion, json.dumps(constraints), plan
+        )
+        np.testing.assert_allclose(actual.root_positions[0, [0, 2]], [0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(actual.root_positions[40, [0, 2]], [0.0, 1.2], atol=1e-6)
+        np.testing.assert_allclose(actual.root_positions[79, [0, 2]], [0.0, 2.4], atol=1e-6)
+
+    def test_loop_only_gives_fullbody_root_xz_priority_over_inside(self):
+        constraints = [{
+            "type": "fullbody",
+            "frame_indices": [0, 1],
+            "root_positions": [[0, 1, 0], [0, 1, 1]],
+            "local_joints_rot": [[[0, 0, 0]], [[0, 0, 0]]],
+        }, {
+            "type": "clip",
+            "purpose": "inside",
+            "mask": {"root_position": [True, True, True], "root_heading": True},
+        }]
+        result = json.loads(kimodo_runtime._suppress_inside_root_xz_when_fullbody(json.dumps(constraints)))
+        self.assertEqual(result[1]["mask"]["root_position"], [False, True, False])
+
     def test_stage2_path_angle_uses_unity_yaw_in_model_root_coordinates(self):
         baseline = {
             "posed_joints": np.zeros((1, 3, 2, 3), dtype=np.float32),
@@ -768,7 +1043,6 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
             foot_contacts=None,
         )
         attachments = []
-        model = SimpleNamespace(fps=30.0)
         plan = {
             "target_frame_count": 6,
             "loop": {
@@ -777,20 +1051,132 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
                 "lock_rotation_x": False, "lock_rotation_y": True, "lock_rotation_z": False,
             },
         }
-        with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(motion)):
-            items, padding = kimodo_runtime._loop_clip_constraints({"posed_joints": np.zeros((1, 6, 2, 3))}, model, plan, attachments)
-
-        self.assertEqual(padding, 2)
-        self.assertEqual(items[0]["target_frame_indices"], [0, 1, 2])
-        self.assertEqual(items[0]["source_frame_indices"], [0, 2])
-        item = items[1]
+        item = kimodo_runtime._build_stage2_loop_window(motion, plan, attachments, 30.0)
         parsed = parse_kmb_clip(item, tuple(attachments), 30.0)
-        self.assertEqual(parsed.target_frame_indices, (5, 6, 7))
-        np.testing.assert_allclose(parsed.motion.root_positions[:, 0], [0, 1, 2])
-        self.assertEqual(item["mask"]["root_position"], [True, True, True])
+        self.assertEqual(parsed.target_frame_indices, (0, 1, 2, 3))
+        np.testing.assert_allclose(parsed.motion.root_positions[:, 0], [0, 1, 2, 3])
+        self.assertEqual(item["source_frame_indices"], [0, 3])
+        self.assertEqual(item["mask"]["root_position"], [True, False, True])
         self.assertTrue(item["mask"]["root_heading"])
-        self.assertEqual(item["mask"]["joints"][0]["position"], [True, True, True])
+        self.assertEqual(item["mask"]["joints"][0]["position"], [False, False, False])
         self.assertTrue(item["mask"]["joints"][0]["rotation"])
+
+    def test_loop_inside_window_repeats_the_inside_source_window_across_output(self):
+        frame_count = 120
+        inside_motion = self._small_kmb(frame_count)
+        stage2_motion = self._small_kmb(frame_count)
+        attachments = [encode_kmb1(inside_motion)]
+        inside = {
+            "type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+            "start_time": 0, "duration": frame_count / 30, "purpose": "inside",
+            "target_frame_indices": list(range(frame_count)),
+        }
+        plan = {
+            "target_frame_count": frame_count,
+            "output_start_frame": 0,
+            "output_frame_count": frame_count,
+            "inside_source_frames": 40,
+            "inside_cycle_frames": 40,
+            "loop": {"enabled": True, "window_frames": 15, "sample_count": 2},
+        }
+        result = json.loads(kimodo_runtime._repeat_loop_window_constraints(
+            json.dumps([inside]), stage2_motion, plan, attachments, 30.0, frame_count))
+        tiled_inside = [item for item in result if item.get("purpose") == "inside"]
+        self.assertEqual([item["target_frame_indices"] for item in tiled_inside], [
+            list(range(0, 40)), list(range(40, 80)), list(range(80, 120)),
+        ])
+        self.assertTrue(all(item["start_time"] == item["target_frame_indices"][0] / 30 for item in tiled_inside))
+
+    def test_loop_without_inside_repeats_stage2_window_and_stage3_constraints_past_three_seconds(self):
+        stage2_motion = self._small_kmb(93)
+        authored = {
+            "type": "fullbody", "frame_indices": [2], "root_positions": [[2, 0.5, 0]],
+            "local_joints_rot": [[[0, 0, 0], [0.1, 0, 0]]], "purpose": "authored_pose",
+        }
+        attachments = []
+        plan = {
+            "target_frame_count": 6,
+            "output_start_frame": 0,
+            "output_frame_count": 6,
+            "loop": {"enabled": True, "window_frames": 3, "sample_count": 2},
+        }
+
+        result = json.loads(kimodo_runtime._repeat_loop_window_constraints(
+            json.dumps([authored]), stage2_motion, plan, attachments, 30.0, 93))
+        loop_windows = [item for item in result if item.get("purpose") == "loop_window"]
+        repeated_authored = [item for item in result if item.get("purpose") == "authored_pose"]
+
+        self.assertEqual(loop_windows[0]["target_frame_indices"], [0, 1, 2])
+        self.assertEqual(loop_windows[-1]["target_frame_indices"], [90, 91, 92])
+        self.assertEqual(repeated_authored[0]["frame_indices"], [2])
+        self.assertEqual(repeated_authored[-1]["frame_indices"], [92])
+        self.assertEqual(len(repeated_authored), 31)
+
+    def test_loop_period_preserves_authored_pose_cycle_without_duplicate_stage2_samples(self):
+        stage2_motion = self._small_kmb(121)
+        authored = {
+            "type": "fullbody",
+            "frame_indices": [0, 10, 20, 30, 39],
+            "root_positions": [[0, 0.5, 0], [1, 0.5, 0], [2, 0.5, 0], [3, 0.5, 0], [4, 0.5, 0]],
+            "local_joints_rot": [[[0, 0, 0], [0.1 * index, 0, 0]] for index in range(5)],
+        }
+        result = json.loads(kimodo_runtime._repeat_loop_window_constraints(
+            json.dumps([authored]), stage2_motion, {
+                "target_frame_count": 80,
+                "output_start_frame": 0,
+                "output_frame_count": 80,
+                "loop": {"enabled": True, "window_frames": 40, "sample_count": 2},
+            }, [], 30.0, 120))
+
+        self.assertFalse(any(item.get("purpose") == "loop_window" for item in result))
+        repeated = [item for item in result if item.get("type") == "fullbody"]
+        frames = [frame for item in repeated for frame in item["frame_indices"]]
+        self.assertEqual(sorted(frames), [
+            0, 10, 20, 30, 39,
+            40, 50, 60, 70, 79,
+            80, 90, 100, 110, 119,
+        ])
+        self.assertEqual(len(frames), len(set(frames)))
+
+    def test_loop_solve_horizon_covers_inside_or_stage2_reference_window(self):
+        reference = self._small_kmb(120)
+        for has_inside in (False, True):
+            with self.subTest(has_inside=has_inside):
+                attachments = [encode_kmb1(reference)] if has_inside else []
+                constraints = []
+                if has_inside:
+                    constraints.append({
+                        "type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+                        "start_time": 0, "duration": 4.0, "purpose": "inside", "post_apply": True,
+                        "target_frame_indices": list(range(120)),
+                    })
+                else:
+                    constraints.append({
+                        "type": "fullbody", "frame_indices": [1], "root_positions": [[1, 0, 0]],
+                        "local_joints_rot": [[[0, 0, 0], [0, 0, 0]]],
+                    })
+                calls = []
+
+                def invoke(name, constraints_json, purpose, frame_count):
+                    calls.append((name, frame_count))
+                    return {
+                        "posed_joints": np.zeros((1, frame_count, 2, 3), dtype=np.float32),
+                        "root_positions": np.zeros((1, frame_count, 3), dtype=np.float32),
+                    }
+
+                request = {"stage_plan": {
+                    "target_frame_count": 6, "output_start_frame": 0, "output_frame_count": 6,
+                    "inside_source_frames": 120 if has_inside else 0,
+                    "loop": {"enabled": True, "window_frames": 3 if has_inside else 120, "sample_count": 2},
+                }}
+                with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(reference)):
+                    output, _, _ = kimodo_runtime._execute_generation_plan(
+                        request, SimpleNamespace(fps=30.0), json.dumps(constraints), invoke,
+                        stage_attachments=attachments)
+
+                self.assertEqual(calls, [("Stage 2", 120), ("Stage 3", 120)])
+                visible, _ = kimodo_runtime._prepare_generation_output(request, output)
+                self.assertEqual(kimodo_runtime._motion_output_frame_count(visible), 6)
 
     def test_kimodo_timeline_segments_preserve_prompt_boundaries(self):
         class RecordingModel:
@@ -870,6 +1256,58 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
         self.assertEqual(result[0]["source_frame_indices"], [0, 4])
         self.assertEqual(len(warnings), 1)
 
+    def test_inside_keyframe_window_spans_all_expanded_source_cycles(self):
+        attachment = encode_kmb1(self._small_kmb(120))
+        item = {
+            "type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+            "start_time": 0, "duration": 4.0, "purpose": "inside", "sample_count": 10,
+            "sampling_mode": "uniform", "target_frame_indices": list(range(120)),
+        }
+        with patch.object(kimodo_runtime, "_out"):
+            result = json.loads(kimodo_runtime._sample_reference_keyframes(
+                json.dumps([item]), [attachment], 30.0,
+                {"target_frame_count": 121, "output_frame_count": 121}, []))
+
+        self.assertEqual(result[0]["source_frame_indices"], [0, 13, 26, 40, 53, 66, 79, 93, 106, 119])
+        parsed = parse_kmb_clip(result[0], (attachment,), 30.0)
+        self.assertEqual(parsed.target_frame_indices[0], 0)
+        self.assertEqual(parsed.target_frame_indices[-1], 119)
+        self.assertEqual(parsed.motion.num_frames, 120)
+
+    def test_loop_inside_samples_the_complete_source_window_before_repetition(self):
+        motion = self._small_kmb(120)
+        item = {
+            "type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+            "start_time": 0, "duration": 4.0, "purpose": "inside", "sample_count": 2,
+            "sampling_mode": "uniform", "target_frame_indices": list(range(120)),
+        }
+        plan = {
+            "target_frame_count": 6, "output_frame_count": 6, "inside_source_frames": 120,
+            "loop": {"enabled": True},
+        }
+        sampled = json.loads(kimodo_runtime._sample_reference_keyframes(
+            json.dumps([item]), [encode_kmb1(motion)], 30.0, plan, []))
+        self.assertEqual(sampled[0]["source_frame_indices"], [0, 119])
+
+    def test_loop_inside_samples_only_the_reference_window_when_output_is_longer(self):
+        motion = self._small_kmb(12)
+        item = {
+            "type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+            "start_time": 0, "duration": 0.4, "purpose": "inside", "sample_count": 2,
+            "sampling_mode": "uniform", "target_frame_indices": list(range(12)),
+        }
+        for inside_frames, expected in ((None, [0, 2]), (0, [0, 2]), (6, [0, 5])):
+            with self.subTest(inside_source_frames=inside_frames):
+                plan = {
+                    "target_frame_count": 12, "output_frame_count": 12,
+                    "loop": {"enabled": True, "window_frames": 3, "sample_count": 2},
+                }
+                if inside_frames is not None:
+                    plan["inside_source_frames"] = inside_frames
+                sampled = json.loads(kimodo_runtime._sample_reference_keyframes(
+                    json.dumps([item]), [encode_kmb1(motion)], 30.0, plan, []))
+                self.assertEqual(sampled[0]["source_frame_indices"], expected)
+
     def test_outside_post_apply_alone_is_deferred_until_stage3(self):
         reference = self._small_kmb(2)
         attachments = [encode_kmb1(reference)]
@@ -913,18 +1351,21 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
                     with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(reference)):
                         output, artifacts, _ = kimodo_runtime._execute_generation_plan(
                             request, SimpleNamespace(fps=30.0), json.dumps([item]), invoke, stage_attachments=attachments)
+                    horizon = max(base_count, start + 93)
                     self.assertEqual([(name, frames) for name, frames, _ in calls],
-                                     [("Stage 2", base_count), ("Stage 3", base_count + 2)])
-                    self.assertEqual([item.get("purpose") for item in calls[1][2] if item.get("type") == "clip"],
-                                     ["loop_begin", "loop_end", "inside"])
+                                     [("Stage 2", horizon), ("Stage 3", horizon)])
+                    purposes = [item.get("purpose") for item in calls[1][2] if item.get("type") == "clip"]
+                    self.assertIn("inside", purposes)
+                    self.assertNotIn("loop_begin", purposes)
+                    self.assertNotIn("loop_end", purposes)
                     final, metadata = kimodo_runtime._prepare_generation_output(request, output)
                     expected = artifacts[-1].output["root_positions"][:, start:start + 6]
                     np.testing.assert_array_equal(final["root_positions"], expected)
                     self.assertEqual(kimodo_runtime._motion_output_frame_count(final), 6)
-                    self.assertEqual(artifacts[-1].frame_count, base_count + 2)
+                    self.assertEqual(artifacts[-1].frame_count, horizon)
                     if debug:
-                        self.assertEqual(kimodo_runtime._motion_output_frame_count(metadata["_debug_motion_output"]), base_count * 2 + 2)
-                        self.assertEqual(metadata["debug_segments"][1]["debug_end_frame_exclusive"], base_count * 2 + 2)
+                        self.assertEqual(kimodo_runtime._motion_output_frame_count(metadata["_debug_motion_output"]), horizon * 2)
+                        self.assertEqual(metadata["debug_segments"][1]["debug_end_frame_exclusive"], horizon * 2)
                     else:
                         self.assertEqual(metadata, {})
                     self.assertEqual(request["stage_plan"]["output_start_frame"], start)
@@ -953,32 +1394,24 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
         self.assertEqual(kimodo_runtime._motion_output_frame_count(metadata["_debug_motion_output"]), 3)
 
     def test_loop_window_limit_uses_sample_density_and_reports_clamping(self):
-        model = SimpleNamespace(fps=30)
-        for samples, expected in ((1, 8), (2, 4), (4, 6)):
+        for samples, expected in ((1, [7]), (2, [0, 7]), (4, [0, 2, 5, 7])):
             plan = {"target_frame_count": 8, "loop": {"enabled": True, "window_frames": 8, "sample_count": samples}}
-            warnings = []
-            with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(self._small_kmb(8))), patch.object(kimodo_runtime, "_out"):
-                items, padding = kimodo_runtime._loop_clip_constraints({}, model, plan, [], warnings)
-            self.assertEqual(padding, expected - 1)
-            self.assertEqual(len(warnings), 0 if expected == 8 else 1)
-            self.assertEqual(len(items[0]["source_frame_indices"]), min(samples, expected))
+            item = kimodo_runtime._build_stage2_loop_window(self._small_kmb(8), plan, [], 30.0)
+            self.assertEqual(item["source_frame_indices"], expected)
 
     def test_loop_uniform_sampling_keeps_terminal_seam_frame(self):
-        model = SimpleNamespace(fps=30)
         motion = self._small_kmb(8)
         for samples, expected in ((1, [3]), (2, [0, 3]), (3, [0, 2, 3])):
             plan = {
                 "target_frame_count": 8,
                 "loop": {"enabled": True, "window_frames": 4, "sample_count": samples},
             }
-            with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(motion)):
-                items, _ = kimodo_runtime._loop_clip_constraints({}, model, plan, [])
-            self.assertEqual(items[0]["source_frame_indices"], expected)
-            self.assertEqual(items[0]["source_frame_indices"][-1], 3)
+            item = kimodo_runtime._build_stage2_loop_window(motion, plan, [], 30.0)
+            self.assertEqual(item["source_frame_indices"], expected)
+            self.assertEqual(item["source_frame_indices"][-1], 3)
 
     def test_loop_seam_channels_always_lock_body_pose(self):
         motion = self._small_kmb(8)
-        model = SimpleNamespace(fps=30)
         expected = {
             ("positionX",): ([True, False, False], False),
             ("positionY",): ([False, True, False], False),
@@ -994,10 +1427,8 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
                              "seam_channels": list(channels)},
                 }
                 attachments = []
-                with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload",
-                                  return_value=encode_kmb1(motion)):
-                    items, _ = kimodo_runtime._loop_clip_constraints({}, model, plan, attachments)
-                mask = items[0]["mask"]
+                item = kimodo_runtime._build_stage2_loop_window(motion, plan, attachments, 30.0)
+                mask = item["mask"]
                 self.assertEqual(mask["root_position"], root_position)
                 self.assertEqual(mask["root_heading"], heading)
                 self.assertFalse(mask["root_rotation"])
@@ -1006,7 +1437,6 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
 
     def test_loop_position_seam_locks_only_selected_root_axes(self):
         motion = self._small_kmb(8)
-        model = SimpleNamespace(fps=30)
         for axis, expected_index in (("x", 0), ("y", 1), ("z", 2)):
             with self.subTest(axis=axis):
                 attachments = []
@@ -1015,18 +1445,47 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
                     "loop": {"enabled": True, "window_frames": 3, "sample_count": 2,
                              f"lock_position_{axis}": True},
                 }
-                with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload",
-                                  return_value=encode_kmb1(motion)):
-                    items, _ = kimodo_runtime._loop_clip_constraints({}, model, plan, attachments)
-                tail = kimodo_runtime.parse_kmb1(attachments[1])
-                source_start = motion.root_positions[0]
-                original_end = motion.root_positions[7]
-                expected = original_end.copy()
-                expected[expected_index] = source_start[expected_index]
-                np.testing.assert_allclose(tail.root_positions[0], expected, atol=1e-5)
-                self.assertEqual(items[1]["mask"]["root_position"], [True, True, True])
-                self.assertEqual(len(items[1]["mask"]["joints"]), len(motion.joint_names) - 1)
-                self.assertTrue(all(item["rotation"] for item in items[1]["mask"]["joints"]))
+                item = kimodo_runtime._build_stage2_loop_window(motion, plan, attachments, 30.0)
+                expected_axes = [False, False, False]
+                expected_axes[expected_index] = True
+                self.assertEqual(item["mask"]["root_position"], expected_axes)
+                self.assertEqual(len(item["mask"]["joints"]), len(motion.joint_names) - 1)
+                self.assertTrue(all(joint["rotation"] for joint in item["mask"]["joints"]))
+
+    def test_loop_axis_locks_control_each_repeated_anchor_without_closing_unselected_travel(self):
+        from scipy.spatial.transform import Rotation
+
+        motion = self._small_kmb(8)
+        roots = np.column_stack((np.arange(8), np.arange(8) * 0.1, np.arange(8) * 2)).astype(np.float32)
+        rotations = motion.local_rot_quats.copy()
+        rotations[:, 0] = Rotation.from_euler("y", np.arange(8) * 0.1).as_quat()[:, [3, 0, 1, 2]]
+        motion = KmbMotion(**{**motion.__dict__, "root_positions": roots, "local_rot_quats": rotations})
+
+        for loop in ({"lock_position_x": True, "lock_rotation_y": True}, {"seam_channels": ["positionX", "RotationY"]}):
+            with self.subTest(loop=loop):
+                rotation, offset, delta_yaw = kimodo_runtime._loop_tile_transform(
+                    motion, roots[0], 0.0, 4, loop)
+                actual_anchor = rotation @ roots[0] + offset
+                np.testing.assert_allclose(actual_anchor, [roots[0, 0], roots[4, 1], roots[4, 2]])
+                self.assertAlmostEqual(delta_yaw, 0.0)
+
+    def test_loop_repeats_stage3_root_constraints_and_reanchors_each_copy(self):
+        constraints = [{
+            "type": "root2d", "frame_indices": [1, 7], "smooth_root_2d": [[1, 0], [100, 0]],
+        }]
+        result = json.loads(kimodo_runtime._repeat_loop_window_constraints(
+            json.dumps(constraints), self._small_kmb(12), {
+                "output_start_frame": 0, "output_frame_count": 12,
+                "loop": {"enabled": True, "window_frames": 3, "sample_count": 2},
+            }, [], 30.0, 12))
+        roots = [item for item in result if item.get("type") == "root2d"]
+        samples = {
+            frame: point
+            for item in roots
+            for frame, point in zip(item["frame_indices"], item["smooth_root_2d"])
+        }
+        self.assertNotIn(100, [point[0] for point in samples.values()])
+        self.assertAlmostEqual(samples[7][0], 7.0)
 
     def test_heading_only_override_reaches_inside_fullbody_and_loop_references(self):
         from scipy.spatial.transform import Rotation
@@ -1045,8 +1504,9 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
             calls.append((name, json.loads(constraints)))
             return output
 
-        request = {"stage_plan": {"target_frame_count": 6, "trajectory": {
+        request = {"stage_plan": {"target_frame_count": 6, "output_frame_count": 6, "trajectory": {
             "enabled": True, "override_heading": True, "heading_degrees": 90},
+            "inside_source_frames": 3,
             "loop": {"enabled": True, "window_frames": 3, "sample_count": 2}}}
         with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(reference)):
             kimodo_runtime._execute_generation_plan(request, SimpleNamespace(fps=30), json.dumps([clip, point]),
@@ -1054,19 +1514,21 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
         self.assertEqual([name for name, _ in calls], ["Stage 2", "Stage 3"])
         final = calls[-1][1]
         yaw = Rotation.from_euler("y", -math.pi / 2)
-        for purpose in ("inside", "loop_begin", "loop_end"):
-            item = next(item for item in final if item.get("purpose") == purpose)
+        inside_tiles = [item for item in final if item.get("purpose") == "inside"]
+        self.assertEqual(inside_tiles[0]["target_frame_indices"], [0, 1, 2])
+        self.assertEqual(inside_tiles[1]["target_frame_indices"], [3, 4, 5])
+        for item in inside_tiles[:2]:
             motion = parse_kmb_clip(item, tuple(attachments), 30).motion
             actual = Rotation.from_quat(motion.local_rot_quats[0, 0, [1, 2, 3, 0]])
             np.testing.assert_allclose(actual.as_matrix(), yaw.as_matrix(), atol=1e-6)
         body = next(item for item in final if item.get("type") == "fullbody")
         actual = Rotation.from_rotvec(body["local_joints_rot"][0][0])
         np.testing.assert_allclose(actual.as_matrix(), (yaw * Rotation.from_euler("x", 0.2)).as_matrix(), atol=1e-6)
-        self.assertEqual(body["root_positions"][0][1], 0.3)
-        self.assertEqual(body["local_joints_rot"][0][1], [0.1, 0, 0])
+        self.assertAlmostEqual(body["root_positions"][0][1], 0.3)
+        np.testing.assert_allclose(body["local_joints_rot"][0][1], [0.1, 0, 0])
         np.testing.assert_allclose(reference.local_rot_quats[:, 0], np.tile([1, 0, 0, 0], (6, 1)))
 
-    def test_loop_opening_window_and_alignment_use_frame_zero_with_or_without_foot_events(self):
+    def test_loop_window_tiles_align_each_copy_to_the_stage2_anchor(self):
         from scipy.spatial.transform import Rotation
 
         for context in (0, 2):
@@ -1080,26 +1542,27 @@ class QuickServerProtocolV2Tests(unittest.TestCase):
             for foot_contacts in (None, contacts):
                 with self.subTest(context=context, has_foot_events=foot_contacts is not None):
                     reference = KmbMotion(**{**motion.__dict__, "local_rot_quats": rotations, "foot_contacts": foot_contacts})
-                    attachments = []
                     plan = {"target_frame_count": motion.num_frames, "output_start_frame": context,
-                            "output_frame_count": 8, "loop": {"enabled": True, "window_frames": 3, "sample_count": 2}}
-                    with patch.object(kimodo_runtime, "_build_generate_flatbuffer_payload", return_value=encode_kmb1(reference)):
-                        items, padding = kimodo_runtime._loop_clip_constraints({}, SimpleNamespace(fps=30), plan, attachments)
-                    opening, tail = [parse_kmb_clip(item, tuple(attachments), 30).motion for item in items]
-                    for item, start in zip(items, (context, context + 7)):
-                        self.assertEqual(item["anchor_source_frame"], context)
-                        self.assertEqual(item["source_start_frame"], context)
-                        self.assertEqual(item["source_end_frame_exclusive"], context + 3)
-                        self.assertEqual(item["target_frame_indices"], list(range(start, start + 3)))
-                        self.assertEqual(item["source_frame_indices"], [0, 2])
-                    self.assertEqual(padding, 2)
-                    np.testing.assert_allclose(opening.root_positions, reference.root_positions[context:context + 3])
-                    np.testing.assert_allclose(opening.local_rot_quats, reference.local_rot_quats[context:context + 3])
-                    np.testing.assert_allclose(tail.root_positions[0], reference.root_positions[context + 7], atol=1e-6)
-                    rotation = Rotation.from_euler("y", 0.7)
-                    expected = rotation.apply(opening.root_positions - opening.root_positions[0]) + reference.root_positions[context + 7]
-                    np.testing.assert_allclose(tail.root_positions, expected, atol=1e-6)
-                    np.testing.assert_allclose(tail.local_rot_quats[0, 0], reference.local_rot_quats[context + 7, 0], atol=1e-6)
+                            "output_frame_count": 8, "inside_source_frames": 3,
+                            "loop": {"enabled": True, "window_frames": 3, "sample_count": 2}}
+                    item = {"type": "clip", "format": "kmb_attachment_v1", "attachment": 0,
+                            "start_time": context / 30, "duration": motion.num_frames / 30,
+                            "purpose": "inside", "target_frame_indices": list(range(motion.num_frames))}
+                    attachments = [encode_kmb1(reference)]
+                    result = json.loads(kimodo_runtime._repeat_loop_window_constraints(
+                        json.dumps([item]), reference, plan, attachments, 30, 8))
+                    tiled = [
+                        value for value in result
+                        if value.get("purpose") == "inside" and
+                        value.get("target_frame_indices", [context])[0] >= context
+                    ]
+                    self.assertEqual(tiled[0]["target_frame_indices"], list(range(context, context + 3)))
+                    self.assertEqual(tiled[1]["target_frame_indices"], list(range(context + 3, context + 6)))
+                    second = parse_kmb_clip(tiled[1], tuple(attachments), 30).motion
+                    np.testing.assert_allclose(second.root_positions[0], reference.root_positions[context + 3], atol=1e-6)
+                    expected_rotation = Rotation.from_quat(reference.local_rot_quats[context + 3, 0, [1, 2, 3, 0]])
+                    actual_rotation = Rotation.from_quat(second.local_rot_quats[0, 0, [1, 2, 3, 0]])
+                    np.testing.assert_allclose(actual_rotation.as_matrix(), expected_rotation.as_matrix(), atol=1e-6)
 
     def test_ardy_single_frame_reference_has_one_conditioning_frame_after_velocity_encoding(self):
         calls = []

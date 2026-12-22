@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from core import support_analysis
+
 
 _DEFAULT_KEYFRAME_COUNT = 8
 _MIN_CONTACT_STATE_FRAMES = 4
@@ -29,12 +31,24 @@ def build_generation_analysis(request: dict[str, Any], model: Any, output: dict[
         contacts = np.asarray(output.get("foot_contacts", []))
         if contacts.ndim == 3:
             contacts = contacts[0]
+        skeleton = getattr(model, "skeleton", None)
+        if joints.shape[1] == 77 and hasattr(skeleton, "somaskel77"):
+            skeleton = skeleton.somaskel77
+        elif joints.shape[1] == 30 and hasattr(skeleton, "somaskel30"):
+            skeleton = skeleton.somaskel30
+        names = tuple(getattr(skeleton, "bone_order_names", ()))
+        try:
+            support = (support_analysis.analyze_positions(joints[..., :3], names, fps) if names else
+                       support_analysis.unavailable(fps, len(joints), "Skeleton joint names are unavailable"))
+        except (ValueError, FloatingPointError) as exc:
+            support = support_analysis.unavailable(fps, len(joints), exc)
         return {
             "keyframes": [
                 {**keyframe, "time": round(int(keyframe["frame"]) / fps, 6)}
                 for keyframe in _select_position_keyframes(joints, root_index, _keyframe_count(options, len(joints)))
             ],
             "foot_contact_changes": _foot_contact_changes(contacts),
+            "support_tracks": [{"clip_index": 0, **support}],
         }
     except Exception as exc:
         return {"keyframes": [], "warnings": [f"keyframe analysis unavailable: {exc}"]}
@@ -46,6 +60,7 @@ def build_clip_constraint_analysis(clips: list[dict[str, Any]], options: dict[st
         raise ValueError("analysis_only requires at least one ClipConstraint.")
     markers: list[dict[str, int | float]] = []
     foot_contact_changes: list[dict[str, int | bool | str]] = []
+    support_tracks = []
     for clip_index, clip in enumerate(clips):
         roots = np.asarray(clip["root_positions"], dtype=np.float64)
         quats = np.asarray(clip["local_rot_quats"], dtype=np.float64)
@@ -62,11 +77,16 @@ def build_clip_constraint_analysis(clips: list[dict[str, Any]], options: dict[st
             {"clip_index": clip_index, **change}
             for change in _foot_contact_changes(clip.get("foot_contacts"))
         )
+        try:
+            support = support_analysis.analyze_kmb_clip(clip)
+        except (ValueError, FloatingPointError) as exc:
+            support = support_analysis.unavailable(clip.get("fps", 30.), len(roots), exc)
+        support_tracks.append({"clip_index": clip_index, **support})
     markers.sort(key=lambda item: (-float(item["saliency"]), int(item["clip_index"]), int(item["frame"])))
     foot_contact_changes.sort(
         key=lambda item: (int(item["duration_frames"]), int(item["clip_index"]), str(item["foot"]), int(item["frame"]))
     )
-    return {"keyframes": markers, "foot_contact_changes": foot_contact_changes}
+    return {"keyframes": markers, "foot_contact_changes": foot_contact_changes, "support_tracks": support_tracks}
 
 
 def _analysis_options(request: dict[str, Any]) -> dict[str, Any] | None:

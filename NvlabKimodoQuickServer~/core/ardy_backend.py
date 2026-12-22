@@ -426,7 +426,7 @@ def _normalize_fixed_clip_constraints(value, attachments, model, profile):
         indices = np.asarray(indices)[selected]
         candidates.append(SimpleNamespace(
             name="clip", frame_indices=torch.as_tensor(indices, dtype=torch.long, device=model.device),
-            root_position=min(indices) < 0 or parsed.mask is None or any(parsed.mask.root_position),
+            root_position=min(indices) < 0 or parsed.mask is None or any(parsed.mask.root_position[axis] for axis in (0, 2)),
             smooth_root_2d=roots[selected][:, [0, 2]],
             global_root_heading=compute_global_heading(positions[selected], skeleton),
         ))

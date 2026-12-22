@@ -129,8 +129,11 @@ def normalize_constraints_to_anchor(constraints_lst: list):
         if len(constraint.frame_indices) == 0:
             continue
         rank = priority.get(getattr(constraint, "name", ""), 0)
-        if getattr(constraint, "name", "") == "clip" and not getattr(constraint, "root_position", False):
-            rank = 0
+        if getattr(constraint, "name", "") == "clip":
+            axes = getattr(constraint, "root_position_axes", None)
+            planar = bool(axes[[0, 2]].any()) if axes is not None else getattr(constraint, "root_position", False)
+            if not planar:
+                rank = 0
         if rank:
             candidates.append((int(constraint.frame_indices.min().item()), -rank, order, constraint))
     if not candidates:

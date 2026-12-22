@@ -65,7 +65,7 @@ def _build_protocol_help(kimodo_root: str = "") -> dict[str, Any]:
             },
             {
                 "cmd": "generate",
-                "description": "Queue motion generation, or analyze KMB ClipConstraints when analysis_option.analysis_only is true. Set output_mp4 to true to save an MP4 in the QuickServer directory and return mp4_path. Choose model and text_encoder_mode from runtime.list_models for motion generation.",
+                "description": "Queue motion generation, or analyze KMB ClipConstraints when analysis_option.analysis_only is true. Analysis includes support_tracks by default: native-frame support segments, switches and uncalibrated evidence scores. Set output_mp4 to true to save an MP4 in the QuickServer directory and return mp4_path. Choose model and text_encoder_mode from runtime.list_models for motion generation.",
                 "fields": [
                     "prompt", "model", "text_encoder_mode", "duration", "constraints_json",
                     "kmb_attachments", "attachment_byte_length", "analysis_option",
@@ -1175,6 +1175,32 @@ def _task_status_payload(task: dict[str, Any] | None) -> dict[str, Any]:
     return payload
 
 
+def _task_history_snapshot(task: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields needed to answer a status query after completion."""
+    return {
+        "task_id": str(task.get("task_id") or ""),
+        "state": str(task.get("state") or "closed"),
+        "status_message": str(task.get("status_message") or ""),
+        "phase": str(task.get("phase") or ""),
+        "progress_current": int(task.get("progress_current") or 0),
+        "progress_total": int(task.get("progress_total") or 0),
+        "progress_rate": task.get("progress_rate"),
+        "eta_seconds": task.get("eta_seconds"),
+    }
+
+
+def _release_completed_task_inputs(task: dict[str, Any]) -> None:
+    """Drop generation inputs once the worker has produced its terminal result."""
+    task["request"] = {}
+    task["attachments"] = ()
+
+
+def _release_completed_task_result(task: dict[str, Any]) -> None:
+    """Drop response buffers once the client stream has finished."""
+    task["response"] = None
+    task["binary"] = None
+
+
 def _update_task_progress(task: dict[str, Any], message: str) -> None:
     text = str(message or "").strip()
     task["status_message"] = text
@@ -1623,13 +1649,15 @@ def _run_supervisor(args: argparse.Namespace, root_dir: str, logger: SetupLogger
             task["request_id"],
         )
         task["binary"] = binary_payload
-        task["event"].set()
         task_status = str((response or {}).get("status") or ("cancelled" if task["cancel_event"].is_set() else "closed"))
         message = str((response or {}).get("message") or task.get("status_message") or "Task closed.")
         task["state"] = task_status
         task["eta_seconds"] = 0.0 if task_status in ("done", "cancelled", "error") else task.get("eta_seconds")
         state["tasks"].pop(task["task_id"], None)
-        state["recent_tasks"][task["task_id"]] = task
+        state["recent_tasks"][task["task_id"]] = _task_history_snapshot(task)
+        _release_completed_task_inputs(task)
+        if task.get("response_sent"):
+            _release_completed_task_result(task)
         if len(state["recent_tasks"]) > 128:
             state["recent_tasks"].pop(next(iter(state["recent_tasks"])))
         if session.get("active") is task:
@@ -1639,6 +1667,7 @@ def _run_supervisor(args: argparse.Namespace, root_dir: str, logger: SetupLogger
             retire_session_locked(session)
         else:
             mark_session_ready_locked(session)
+        task["event"].set()
 
     def close_session_locked(session: dict[str, Any], reason: str) -> None:
         session["closed"] = True
@@ -2158,6 +2187,10 @@ def _run_supervisor(args: argparse.Namespace, root_dir: str, logger: SetupLogger
             _write_protocol_message(file, writer_lock, response, binary_payload)
         except Exception:
             return
+        finally:
+            with state_lock:
+                task["response_sent"] = True
+                _release_completed_task_result(task)
 
     def client_worker(conn: socket.socket, addr: tuple[str, int]) -> None:
         connection_id = f"connection:{next(state['connection_counter'])}"
@@ -2298,6 +2331,7 @@ def _run_supervisor(args: argparse.Namespace, root_dir: str, logger: SetupLogger
                                     "event": threading.Event(),
                                     "response": None,
                                     "binary": None,
+                                    "response_sent": False,
                                     "state": "queued",
                                     "status_message": f"Task '{task_id}' waiting in queue.",
                                     "phase": "queued",

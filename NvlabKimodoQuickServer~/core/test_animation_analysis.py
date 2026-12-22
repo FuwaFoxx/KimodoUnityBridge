@@ -39,7 +39,7 @@ class AnimationAnalysisTests(unittest.TestCase):
             {"analysis_only": True, "keyframe_count": 5},
         )
         self.assertEqual(5, len(result["keyframes"]))
-        self.assertEqual({"keyframes", "foot_contact_changes"}, set(result))
+        self.assertEqual({"keyframes", "foot_contact_changes", "support_tracks"}, set(result))
         self.assertTrue(all(item["clip_index"] == 0 for item in result["keyframes"]))
         self.assertEqual(
             sorted(result["keyframes"], key=lambda item: (-item["saliency"], item["frame"])),
